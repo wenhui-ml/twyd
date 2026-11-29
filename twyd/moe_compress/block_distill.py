@@ -42,6 +42,7 @@ class BlockDistillConfig:
     max_grad_norm: float = 1.0
     cos_weight: float = 0.2
     aux_weight: float = 0.01
+    loss_mode: str = "global"   # "global" | "tok_rel" (per-token normalized MSE defeating outlier hijack)
     eval_every: int = 150
     seed: int = 42
 
@@ -254,9 +255,15 @@ def distill_moe_layer_fullrank(
                 xb, router_w, gate_up, down_p, act_fn, top_k, norm_topk
             )
         pred_f = pred.float()
-        rel_mse = ((pred_f - yb) ** 2).sum() / (yb * yb).sum().clamp_min(1e-12)
+        diff_sq = (pred_f - yb) ** 2
+        y_sq = yb * yb
+        rel_mse = diff_sq.sum() / y_sq.sum().clamp_min(1e-12)
         cos_l = (1.0 - F.cosine_similarity(pred_f, yb, dim=-1)).mean()
-        loss = rel_mse + cfg.cos_weight * cos_l + cfg.aux_weight * aux_l.float()
+        if cfg.loss_mode == "tok_rel":
+            tok_rel = (diff_sq.sum(dim=-1) / y_sq.sum(dim=-1).clamp_min(1e-6)).mean()
+            loss = tok_rel + cfg.cos_weight * cos_l + 0.05 * rel_mse + cfg.aux_weight * aux_l.float()
+        else:
+            loss = rel_mse + cfg.cos_weight * cos_l + cfg.aux_weight * aux_l.float()
         loss.backward()
         torch.nn.utils.clip_grad_norm_([router_w, gate_up, down_p], cfg.max_grad_norm)
         opt.step()

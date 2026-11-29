@@ -66,6 +66,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--router-lr-scale", type=float, default=2.0)
     p.add_argument("--cos-weight", type=float, default=0.2)
     p.add_argument("--aux-weight", type=float, default=0.01)
+    p.add_argument("--loss-mode", default="global", choices=["global", "tok_rel"])
     p.add_argument("--device", default="cuda:0")
     return p.parse_args()
 
@@ -78,11 +79,17 @@ def main() -> None:
 
     tok = AutoTokenizer.from_pretrained(args.teacher)
 
-    # Build balanced 50% Prose (FineWeb + Cosmopedia) + 50% Open Instruct/QA (sft_paper8) dataset
+    # Build balanced 50% Prose/Knowledge (Knowledge + FineWeb + Cosmopedia) + 50% Open Instruct/QA (sft_paper8)
     half_seqs = args.num_seqs // 2
+    prose_sources = [
+        os.path.join(ROOT, "data/pt_knowledge.jsonl"),
+        os.path.join(ROOT, "data/fw_score4_200M.jsonl"),
+        os.path.join(ROOT, "data/pt_cosmopedia_v3_pool.jsonl"),
+    ]
+    prose_sources = [p for p in prose_sources if os.path.isfile(p)]
     prose_batches = load_calib_batches(
         tok,
-        [os.path.join(ROOT, "data/fw_score4_200M.jsonl"), os.path.join(ROOT, "data/pt_cosmopedia_v3_pool.jsonl")],
+        prose_sources,
         num_seqs=half_seqs,
         seq_len=args.seq_len,
         batch_size=4,
@@ -140,6 +147,7 @@ def main() -> None:
         router_lr_scale=args.router_lr_scale,
         cos_weight=args.cos_weight,
         aux_weight=args.aux_weight,
+        loss_mode=args.loss_mode,
     )
 
     layer_stats = []

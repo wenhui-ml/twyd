@@ -89,18 +89,31 @@ class MoeExpertLoRAWrapper(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         base = self.base_experts
-        final_hidden_states = torch.zeros_like(hidden_states)
+        N, H = hidden_states.shape
+        E = int(base.num_experts)
+        top_k = int(top_k_index.shape[1])
+
+        # Fast single-argsort + single bincount dispatch (1 host sync/layer instead of E)
+        flat_e = top_k_index.reshape(-1)
+        flat_w = top_k_weights.reshape(-1).to(hidden_states.dtype)
+        tok_ids = torch.arange(N, device=hidden_states.device).unsqueeze(1).expand(N, top_k).reshape(-1)
+
         with torch.no_grad():
-            expert_mask = F.one_hot(top_k_index, num_classes=base.num_experts).permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+            counts_list = torch.bincount(flat_e, minlength=E).long().tolist()
+            order = torch.argsort(flat_e, stable=False)
+        sorted_tok = tok_ids.index_select(0, order)
+        sorted_w = flat_w.index_select(0, order)
 
-        for expert_idx in expert_hit:
-            e = int(expert_idx[0].item())
-            if e == base.num_experts:
+        final_hidden_states = torch.zeros((N, H), dtype=hidden_states.dtype, device=hidden_states.device)
+        offset = 0
+        for e, cnt in enumerate(counts_list):
+            if cnt == 0:
                 continue
-            top_k_pos, token_idx = torch.where(expert_mask[e])
-            cur = hidden_states[token_idx]
+            token_idx = sorted_tok[offset : offset + cnt]
+            w_sel = sorted_w[offset : offset + cnt].unsqueeze(-1)
+            offset += cnt
 
+            cur = hidden_states.index_select(0, token_idx)
             # gate_up: base + scale * (cur @ A^T) @ B^T
             gu_out = F.linear(cur, base.gate_up_proj[e]) + self.scale * F.linear(
                 F.linear(cur, self.gu_A[e]), self.gu_B[e]
@@ -112,7 +125,7 @@ class MoeExpertLoRAWrapper(nn.Module):
             dn_out = F.linear(h, base.down_proj[e]) + self.scale * F.linear(
                 F.linear(h, self.dn_A[e]), self.dn_B[e]
             )
-            dn_out = dn_out * top_k_weights[token_idx, top_k_pos, None]
+            dn_out = dn_out * w_sel
             final_hidden_states.index_add_(0, token_idx, dn_out.to(final_hidden_states.dtype))
 
         return final_hidden_states
