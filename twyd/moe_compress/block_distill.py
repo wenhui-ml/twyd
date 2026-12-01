@@ -196,19 +196,54 @@ def distill_moe_layer_fullrank(
     fit_idx = perm[:n_fit]
     val_idx = perm[n_fit:] if n_val > 0 else perm[:n_fit]
 
-    x_fit = x_all.index_select(0, fit_idx)
-    y_fit = y_target_all.index_select(0, fit_idx)
-    x_val = x_all.index_select(0, val_idx)
-    y_val = y_target_all.index_select(0, val_idx)
+    # Keep x_all & y_target_all directly on GPU (zero redundant CPU copies & zero PCIe scatter!)
+    # when total buffer <= 10 GiB (e.g. 1M tokens bf16 = 8 GiB on 24 GB GPU).
+    on_gpu_buf = (
+        dev.type == "cuda"
+        and (x_all.element_size() * x_all.numel() + y_target_all.element_size() * y_target_all.numel()) <= 10 * (1024 ** 3)
+    )
+    if on_gpu_buf:
+        x_buf = x_all.to(device=dev, dtype=torch.bfloat16)
+        y_buf = y_target_all.to(device=dev, dtype=torch.bfloat16)
+        fit_idx_dev = fit_idx.to(dev)
+        val_idx_dev = val_idx.to(dev)
+    else:
+        x_buf = x_all
+        y_buf = y_target_all
+        fit_idx_dev = fit_idx
+        val_idx_dev = val_idx
 
-    # Full-rank fp32 master parameters on device (~0.4 GB for 16 experts!)
+    # Helper to evaluate on validation indices without allocating duplicate full tensors
+    @torch.no_grad()
+    def _eval_val() -> Tuple[float, float, float, float]:
+        E_cur = int(router_w.shape[0])
+        sq_err = sq_ref = cos_sum = 0.0
+        counts = torch.zeros(E_cur, dtype=torch.float64, device=dev)
+        use_amp_v = dev.type == "cuda"
+        n_v = val_idx_dev.shape[0]
+        for s in range(0, n_v, 4096):
+            vi = val_idx_dev[s : min(s + 4096, n_v)]
+            xb = x_buf.index_select(0, vi).to(device=dev, dtype=torch.bfloat16 if use_amp_v else torch.float32)
+            yb = y_buf.index_select(0, vi).to(device=dev, dtype=torch.float32)
+            with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_amp_v):
+                pred, r_logits, _ = fast_olmoe_block_forward(
+                    xb, router_w, gate_up, down_p, act_fn, top_k, norm_topk
+                )
+            pred_f = pred.float()
+            sq_err += float(((pred_f - yb) ** 2).sum().item())
+            sq_ref += float((yb * yb).sum().item())
+            cos_sum += float(F.cosine_similarity(pred_f, yb, dim=-1).sum().item())
+            _, ti = torch.topk(F.softmax(r_logits.float(), dim=-1), top_k, dim=-1)
+            counts += torch.bincount(ti.reshape(-1), minlength=E_cur).double()
+        fracs = counts / max(float(n_v * top_k), 1.0)
+        return sq_err / max(sq_ref, 1e-12), 1.0 - (cos_sum / max(n_v, 1)), float(fracs.min().item()), float(fracs.max().item())
+
+    # Full-rank fp32 master parameters on device (~0.4-0.8 GB for 16-32 experts!)
     router_w = nn.Parameter(moe_block.gate.weight.detach().to(device=dev, dtype=torch.float32).clone())
     gate_up = nn.Parameter(moe_block.experts.gate_up_proj.detach().to(device=dev, dtype=torch.float32).clone())
     down_p = nn.Parameter(moe_block.experts.down_proj.detach().to(device=dev, dtype=torch.float32).clone())
 
-    init_mse, init_cos, min_f, max_f = eval_block_metrics(
-        x_val, y_val, router_w, gate_up, down_p, act_fn, top_k, norm_topk, dev
-    )
+    init_mse, init_cos, min_f, max_f = _eval_val()
 
     best_mse = init_mse
     best_cos = init_cos
@@ -225,9 +260,11 @@ def distill_moe_layer_fullrank(
     base_lrs = [cfg.lr, cfg.lr * cfg.router_lr_scale]
     use_amp = dev.type == "cuda"
 
-    # Pre-shuffle epoch pointers over x_fit
+    # Pre-shuffle epoch pointers over fit_idx_dev
     bs = min(cfg.batch_tokens, n_fit)
     order = torch.randperm(n_fit, generator=g)
+    if on_gpu_buf:
+        order = order.to(dev)
     cursor = 0
 
     for step in range(1, cfg.steps_per_layer + 1):
@@ -242,12 +279,14 @@ def distill_moe_layer_fullrank(
 
         if cursor + bs > n_fit:
             order = torch.randperm(n_fit, generator=g)
+            if on_gpu_buf:
+                order = order.to(dev)
             cursor = 0
-        b_idx = order[cursor : cursor + bs]
+        b_idx = fit_idx_dev.index_select(0, order[cursor : cursor + bs])
         cursor += bs
 
-        xb = x_fit.index_select(0, b_idx).to(device=dev, dtype=torch.bfloat16 if use_amp else torch.float32, non_blocking=True)
-        yb = y_fit.index_select(0, b_idx).to(device=dev, dtype=torch.float32, non_blocking=True)
+        xb = x_buf.index_select(0, b_idx).to(device=dev, dtype=torch.bfloat16 if use_amp else torch.float32, non_blocking=True)
+        yb = y_buf.index_select(0, b_idx).to(device=dev, dtype=torch.float32, non_blocking=True)
 
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_amp):
@@ -269,9 +308,7 @@ def distill_moe_layer_fullrank(
         opt.step()
 
         if step % cfg.eval_every == 0 or step == cfg.steps_per_layer:
-            vmse, vcos, mf, xf = eval_block_metrics(
-                x_val, y_val, router_w, gate_up, down_p, act_fn, top_k, norm_topk, dev
-            )
+            vmse, vcos, mf, xf = _eval_val()
             if vmse < best_mse:
                 best_mse = vmse
                 best_cos = vcos
@@ -282,6 +319,10 @@ def distill_moe_layer_fullrank(
                     gate_up.detach().cpu().clone(),
                     down_p.detach().cpu().clone(),
                 )
+
+    if on_gpu_buf:
+        del x_buf, y_buf, fit_idx_dev, val_idx_dev
+        torch.cuda.empty_cache()
 
     # Copy strictly best validated weights back into native moe_block
     with torch.no_grad():
