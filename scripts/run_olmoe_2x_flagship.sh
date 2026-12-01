@@ -45,7 +45,7 @@ HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 OMP_NUM_THREADS=12 "$PY" -u "$ROOT/script
   --out "$OUT_BD" \
   --num-seqs 2048 --seq-len 512 --steps-per-layer "$STEPS_BD" --batch-tokens 4096 \
   --lr 1.5e-4 --router-lr-scale 2.0 --cos-weight 0.2 --aux-weight 0.01 \
-  --loss-mode tok_rel --device cuda:1 \
+  --loss-mode tok_rel --device cuda:0 --teacher-device cuda:1 \
   > "$OUT_BD/distill.log" 2>&1
 echo "[2x-flagship] Stage 1.5 finished rc=$? $(date '+%F %H:%M')"
 
