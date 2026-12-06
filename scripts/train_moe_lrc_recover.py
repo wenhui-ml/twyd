@@ -34,12 +34,14 @@ if ROOT not in sys.path:
 from twyd.moe_compress.recover import (
     CpuOffloadedAdamW,
     RecoveryConfig,
+    StochasticBf16Adafactor,
     aggregate_teacher_router_targets,
     compute_fused_logit_kl_ce,
     compute_hidden_cosine_loss,
     compute_router_kl_loss,
     extract_teacher_hidden_targets,
     extract_teacher_topk_targets,
+    inject_fast_fullrank_experts_,
     inject_moe_expert_lora_,
     load_cluster_maps,
     save_merged_native_moe,
@@ -394,6 +396,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--kl-topk", type=int, default=256)
     p.add_argument("--kl-temp", type=float, default=1.0)
     p.add_argument("--trainable-scope", default="all_no_embed", choices=["moe", "all_no_embed", "all"])
+    p.add_argument("--optimizer", default="adamw", choices=["adamw", "adafactor_sr"], help="adafactor_sr = on-GPU full-rank Adafactor with stochastic bf16 rounding (~0.2G state for 3.7B!)")
     p.add_argument("--cpu-offload", dest="cpu_offload", action="store_true", default=False)
     p.add_argument("--no-cpu-offload", dest="cpu_offload", action="store_false")
     p.add_argument("--grad-checkpoint", dest="grad_ckpt", action="store_true", default=True)
@@ -446,6 +449,9 @@ def main() -> None:
     if args.lora_rank > 0:
         n_wrapped = inject_moe_expert_lora_(student, rank=args.lora_rank, alpha=args.lora_alpha)
         print(f"[recover] injected mergeable MoeExpertLoRA (r={args.lora_rank}, alpha={args.lora_alpha}) on {n_wrapped} layers", flush=True)
+    else:
+        n_wrapped = inject_fast_fullrank_experts_(student)
+        print(f"[recover] injected zero-param FastFullRankExpertsWrapper (100% FULL RANK) on {n_wrapped} layers", flush=True)
     if args.grad_ckpt:
         student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
@@ -479,7 +485,13 @@ def main() -> None:
     )
 
     base_lrs = [g["lr"] for g in groups]
-    opt = CpuOffloadedAdamW(groups) if cfg.cpu_offload_optimizer else torch.optim.AdamW(groups)
+    if args.optimizer == "adafactor_sr":
+        opt = StochasticBf16Adafactor(groups)
+        print(f"[recover] using on-GPU StochasticBf16Adafactor (~0.2G state, 100% full-rank capable!)", flush=True)
+    elif cfg.cpu_offload_optimizer:
+        opt = CpuOffloadedAdamW(groups)
+    else:
+        opt = torch.optim.AdamW(groups)
 
     if args.mode == "mixed":
         if not args.sft_data:
@@ -641,7 +653,7 @@ def main() -> None:
                 acc_aux += float(aux_l.item()) / args.grad_accum
                 del s_out, loss, kl_l, ce_l, rkl_l, hid_l, aux_l
 
-            if cfg.cpu_offload_optimizer:
+            if isinstance(opt, (CpuOffloadedAdamW, StochasticBf16Adafactor)):
                 gnorm = opt.step(max_grad_norm=cfg.max_grad_norm)
             else:
                 gnorm = float(torch.nn.utils.clip_grad_norm_(

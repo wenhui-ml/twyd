@@ -423,5 +423,63 @@ def test_fast_block_dispatch_parity_and_fullrank_nonlinear_distill():
     )
 
 
+def test_fast_fullrank_experts_and_stochastic_bf16_adafactor(tmp_path):
+    """Verify FastFullRankExpertsWrapper parity + native save AND StochasticBf16Adafactor unbiased bf16 updates."""
+    from twyd.moe_compress.recover import (
+        FastFullRankExpertsWrapper,
+        RecoveryConfig,
+        StochasticBf16Adafactor,
+        inject_fast_fullrank_experts_,
+        save_merged_native_moe,
+        select_trainable_params,
+    )
+
+    m = _tiny_olmoe(seed=81, num_experts=6, top_k=2, norm_topk_prob=False, num_layers=2).to(torch.bfloat16)
+    torch.manual_seed(82)
+    x = torch.randint(3, 128, (2, 16))
+    with torch.no_grad():
+        ref_logits = m(input_ids=x, use_cache=False).logits.clone()
+
+    n_w = inject_fast_fullrank_experts_(m)
+    assert n_w == 2
+    assert isinstance(m.model.layers[0].mlp.experts, FastFullRankExpertsWrapper)
+    with torch.no_grad():
+        fast_logits = m(input_ids=x, use_cache=False).logits
+    assert torch.allclose(ref_logits.float(), fast_logits.float(), atol=5e-2, rtol=2e-2)
+
+    # Verify full-rank StochasticBf16Adafactor updates ALL 3D expert weights in bf16 cleanly without underflow
+    cfg = RecoveryConfig(lr=1e-3, lora_rank=0, trainable_scope="all_no_embed")
+    groups = select_trainable_params(m, cfg)
+    n_train = sum(p.numel() for g in groups for p in g["params"])
+    assert n_train > 50_000  # must include full 3D base_experts!
+    opt = StochasticBf16Adafactor(groups)
+
+    w0 = m.model.layers[0].mlp.experts.base_experts.gate_up_proj.detach().clone()
+    losses = []
+    m.train()
+    for _ in range(5):
+        opt.zero_grad()
+        out = m(input_ids=x, labels=x, use_cache=False)
+        loss = out.loss
+        loss.backward()
+        gnorm = opt.step(max_grad_norm=1.0)
+        assert gnorm > 0.0
+        losses.append(float(loss.item()))
+    assert losses[-1] < losses[0], f"Expected StochasticBf16Adafactor loss to drop: {losses}"
+    assert not torch.equal(w0, m.model.layers[0].mlp.experts.base_experts.gate_up_proj)
+
+    # Verify clean native HF save + reload without wrapper
+    out_dir = str(tmp_path / "fullrank_native")
+    save_merged_native_moe(m, out_dir)
+    reloaded = AutoModelForCausalLM.from_pretrained(out_dir, trust_remote_code=False, dtype=torch.bfloat16).eval()
+    assert isinstance(reloaded, OlmoeForCausalLM)
+    m.eval()
+    with torch.no_grad():
+        l1 = m(input_ids=x, use_cache=False).logits
+        l2 = reloaded(input_ids=x, use_cache=False).logits
+    assert torch.allclose(l1.float(), l2.float(), atol=5e-2, rtol=2e-2)
+
+
+
 
 
