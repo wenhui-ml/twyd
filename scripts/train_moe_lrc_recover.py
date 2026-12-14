@@ -54,10 +54,17 @@ def stream_packed_pt_batches(
     data_files: List[str],
     seq_len: int,
     batch_size: int,
+    skip_lines: int = 0,
 ) -> Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Endless round-robin interleaved stream of packed PT `(input_ids, labels, attention_mask)` batches."""
     eos = tokenizer.eos_token_id
     handles = [open(p, "r", encoding="utf-8") for p in data_files]
+    if skip_lines > 0:
+        for fh in handles:
+            for _ in range(skip_lines):
+                if not fh.readline():
+                    fh.seek(0)
+                    break
     buf: List[int] = []
     seqs: List[torch.Tensor] = []
     f_idx = 0
@@ -388,6 +395,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--kl-weight", type=float, default=2.0)
     p.add_argument("--ce-weight", type=float, default=1.0)
     p.add_argument("--jsd-beta", type=float, default=0.0, help="0=Forward KL; (0,1)=Generalized JSD")
+    p.add_argument("--kl-focus-gamma", type=float, default=0.0, help=">0: detached Focal-KL hard-token weighting")
+    p.add_argument("--skip-lines", type=int, default=0, help="Skip initial N lines per PT data file for fresh-token continuation")
     p.add_argument("--router-kl-weight", type=float, default=0.2)
     p.add_argument("--router-target-mode", default="survivor", choices=["survivor", "cluster"])
     p.add_argument("--hidden-align-weight", type=float, default=0.5)
@@ -461,6 +470,7 @@ def main() -> None:
         kl_weight=args.kl_weight,
         ce_weight=args.ce_weight,
         jsd_beta=args.jsd_beta,
+        kl_focus_gamma=args.kl_focus_gamma,
         router_kl_weight=args.router_kl_weight,
         router_target_mode=args.router_target_mode,
         hidden_align_weight=args.hidden_align_weight,
@@ -507,7 +517,9 @@ def main() -> None:
     else:
         batch_iter = (
             (a, b, c, False)
-            for a, b, c in stream_packed_pt_batches(tokenizer, args.data, args.seq_len, args.batch_size)
+            for a, b, c in stream_packed_pt_batches(
+                tokenizer, args.data, args.seq_len, args.batch_size, skip_lines=args.skip_lines
+            )
         )
 
     student.train()
@@ -616,6 +628,7 @@ def main() -> None:
                     chunk_size=cfg.chunk_size,
                     use_checkpoint=args.grad_ckpt,
                     jsd_beta=cfg.jsd_beta,
+                    kl_focus_gamma=cfg.kl_focus_gamma,
                 )
                 tok_mask = (lbl_s != -100) if is_sft else None
                 rkl_l = (

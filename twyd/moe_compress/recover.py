@@ -32,6 +32,7 @@ class RecoveryConfig:
     kl_weight: float = 2.0
     ce_weight: float = 1.0
     jsd_beta: float = 0.0                  # 0.0 = exact Forward KL; (0,1) = Generalized JSD
+    kl_focus_gamma: float = 0.0            # >0 = detached Focal-KL hard-token weighting (mean=1.0)
     router_kl_weight: float = 0.2
     router_target_mode: str = "survivor"   # "survivor" | "cluster"
     hidden_align_weight: float = 0.5       # same-width hidden cosine alignment weight
@@ -396,8 +397,14 @@ def compute_fused_logit_kl_ce(
     chunk_size: int = 512,
     use_checkpoint: bool = True,
     jsd_beta: float = 0.0,
+    kl_focus_gamma: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute masked mean (kl_loss, ce_loss) over all valid next-token positions (`labels != -100`)."""
+    """Compute masked mean (kl_loss, ce_loss) over all valid next-token positions (`labels != -100`).
+
+    When `kl_focus_gamma > 0`, applies detached smooth Focal-KL token weights
+    `w_i = clamp(kl_i.detach(), 0.05, 10.0) ** gamma` (normalized to mean=1.0 over valid tokens)
+    so gradients concentrate on high-disagreement knowledge/MMLU tokens without biasing the optimum.
+    """
     shift_s = s_logits[:, :-1, :].contiguous()
     shift_y = labels[:, 1:].contiguous().view(-1)
     N, V = shift_s.shape[0] * shift_s.shape[1], shift_s.shape[2]
@@ -405,6 +412,7 @@ def compute_fused_logit_kl_ce(
 
     valid = shift_y != -100
     kl_sum = torch.zeros((), dtype=torch.float32, device=s_logits.device)
+    kl_w_sum = torch.zeros((), dtype=torch.float32, device=s_logits.device)
     ce_sum = torch.zeros((), dtype=torch.float32, device=s_logits.device)
 
     for start in range(0, N, chunk_size):
@@ -429,11 +437,17 @@ def compute_fused_logit_kl_ce(
             kl_c, ce_c = _chunk_topk_kl_ce(sc, ic, ltc, ptc, ptail, yc, T, jsd_beta)
 
         vf = vc.float()
-        kl_sum = kl_sum + (kl_c * vf).sum()
+        if kl_focus_gamma > 0.0:
+            fw = kl_c.detach().clamp(min=0.05, max=10.0).pow(float(kl_focus_gamma)) * vf
+            kl_sum = kl_sum + (kl_c * fw).sum()
+            kl_w_sum = kl_w_sum + fw.sum()
+        else:
+            kl_sum = kl_sum + (kl_c * vf).sum()
+            kl_w_sum = kl_w_sum + vf.sum()
         ce_sum = ce_sum + (ce_c * vf).sum()
 
     denom = valid.float().sum().clamp_min(1.0)
-    return kl_sum / denom, ce_sum / denom
+    return kl_sum / kl_w_sum.clamp_min(1.0), ce_sum / denom
 
 
 @torch.no_grad()
